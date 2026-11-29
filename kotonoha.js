@@ -62,22 +62,22 @@ function update_doc( id, html ) {
   log( "<" )
 }
 
-const sleep = (msec) => {
-  return new Promise(function (resolve) {
-    setTimeout(function () {
-      resolve();
-    }, msec);
-  });
-};
+// 重い処理の途中で、一定時間ごとに event loop へ制御を戻す（入力やスクロールを止めない）
+var last_yield_t = 0;
+async function yieldIfNeeded() {
+  if ( performance.now() - last_yield_t < YIELD_INTERVAL_MS )  return;
+  await new Promise( resolve => setTimeout( resolve, 0 ) );
+  last_yield_t = performance.now();
+}
 
 //
 // 定数
 //
-const CHUNK_YIELD_MS       = 1;   // チャンク処理の合間にイベントループへ制御を戻す待ち時間
-const GREP_YIELD_STEP_DIV  = 10;  // grep() のループを何分割してsleepを挟むか
-const CANDIDATE_CHUNK_DIV  = 10;  // candidate_words のチャンクサイズ = lines.length / この値
-const CANDIDATE_CHUNK_MIN  = 20;  // candidate_words の最小チャンクサイズ
-const REFINE_CHUNK_DIV     = 20;  // refine_words のチャンクサイズ = dict.words.length / この値
+const YIELD_INTERVAL_MS    = 10;  // この時間(ms)を超えて処理を続けたら event loop へ制御を戻す
+const GREP_CHECK_STEP      = 256; // grep() が何単語ごとに yield / 中断チェックをするか
+const LAZY_INITIAL_LINES   = 100; // 候補表示で最初に描画する行数
+const LAZY_APPEND_LINES    = 100; // スクロールの終端に近づいたときに追加する行数
+const LAZY_SCROLL_MARGIN   = 200; // 終端まで残りこの px 未満になったら追加する
 const HIST_CHARS_COLUMNS   = 6;   // 文字ヒストグラムの1行あたりの表示数
 const REFINE_WORDS_COLUMNS = 3;   // 絞り込み候補の1行あたりの表示数
 const INPUTS_STORAGE_KEY   = 'kotonoha_lens_inputs'; // 入力欄の内容を保存する localStorage のキー
@@ -109,7 +109,8 @@ const dict = {
   words:       [], // 単語（表記そのまま）
   hira:        [], // 単語をひらがな化したもの
   chars:       [], // 単語に含まれる文字（重複除去 + ソート済み）
-  charsShrunk: [], // 異なり文字集合が同じ単語をまとめた版（'いんしょう'と'しょういん'を区別しない）
+  html:        [], // 単語を HTML エスケープしたもの（表示用に起動時に 1 回だけ作る）
+  first:       [], // 同じ表記の単語が前にも出てきていなければ true（絞り込み候補で 1 回だけ数える）
 };
 
 var in_analyze     = false;
@@ -121,22 +122,16 @@ function start() {
   //
   // kotonoha.txt を内容から dict.words[] を作る
   //
-  let shrinked_DB = new Set();
-
+  const seen = new Set();
   const push = (wd) => {
     let hira = kataToHira( wd );
     dict.words.push( wd );
+    dict.html.push( escapeHTML( wd ) );
+    dict.first.push( !seen.has( wd ) );
+    seen.add( wd );
     dict.hira.push( hira );
     let ua = uniqSorted( hira.split( '' ) );   // ['た','ま','て','ば','こ']
     dict.chars.push( ua );                     // ['たまてばこ']
-    if ( shrinked_DB.has( ua.join('') ) ) {
-      dict.charsShrunk.push( [] );
-    }
-    else {
-      // 'いんしょう' と 'しょういん' を区別しない
-      dict.charsShrunk.push( ua );
-      shrinked_DB.add( ua.join('') );
-    }
   };
 
   let lead = '';
@@ -164,6 +159,9 @@ function start() {
     let btn = document.getElementById( id )
     btn.addEventListener( "input", check_input );
   });
+
+  setupLazyScroll( 'candidate_words' );
+  setupLazyScroll( 'refine_words' );
 
   loadInputs();
 
@@ -238,21 +236,11 @@ function check_input() {
       cur_chars[ id ] = kataToHira( str );
     }
   });
-  if ( changed ) {
-    in_analyze = true;
-    analyze();
-  }
+  if ( changed )  analyze();
 
   log( "< check_input()" );
 }
 
-var shrinked = false;
-function OnShrinkClick() {
-  shrinked = !shrinked;
-  log( "click() " + shrinked );
-  document.getElementById( "Shrink" ).value = shrinked? "Normal" : "Shrink";
-  refine();
-};
 //
 //
 // 直近の検索結果に関する状態
@@ -263,16 +251,35 @@ let searchState = {
 };
 
 //
-// チャンクに分割しながら、時々 event loop に制御を渡しつつ
-// html を組み立てて id の要素に反映する（重い整形処理の共通化）
+// 長い一覧は先頭の LAZY_INITIAL_LINES 行だけを描画し、
+// 残りはスクロールが終端に近づいたときに追加する（全件を DOM に入れると重いため）
+// 表示内容は全件描画した場合と同じ。format() は行の配列を html にする関数。
 //
-async function renderChunked( id, items, chunkSize, formatChunk ) {
-  let doc = '';
-  for ( let i = 0; i < items.length; i += chunkSize ) {
-    doc += formatChunk( items.slice( i, i + chunkSize ) ) + "<br>";
-    await sleep( CHUNK_YIELD_MS );
-  }
-  update_doc( id, doc );
+const lazyLists = {};  // id => { lines, format, shown }
+
+function appendLazy( id, count ) {
+  let st = lazyLists[ id ];
+  if ( !st || st.shown >= st.lines.length )  return;
+  let end = Math.min( st.lines.length, st.shown + count );
+  document.getElementById( id ).insertAdjacentHTML( 'beforeend',
+    st.format( st.lines.slice( st.shown, end ) ) + "<br>" );
+  st.shown = end;
+}
+
+function renderLazy( id, lines, format ) {
+  lazyLists[ id ] = { lines: lines, format: format, shown: 0 };
+  update_doc( id, '' );
+  appendLazy( id, LAZY_INITIAL_LINES );
+}
+
+function setupLazyScroll( id ) {
+  let box = document.getElementById( id ).closest( '.box' );
+  box.addEventListener( "scroll", () => {
+    while ( box.scrollHeight - box.scrollTop - box.clientHeight < LAZY_SCROLL_MARGIN &&
+            lazyLists[ id ] && lazyLists[ id ].shown < lazyLists[ id ].lines.length ) {
+      appendLazy( id, LAZY_APPEND_LINES );
+    }
+  });
 }
 
 async function grep( pattern, blow_chars, ng_chars ) {
@@ -286,11 +293,14 @@ async function grep( pattern, blow_chars, ng_chars ) {
 
   let blow_a   = blow_chars.split('')
   let lines    = [];
-  let step     = Math.max( 1, Math.floor( dict.words.length / GREP_YIELD_STEP_DIV ) );
 
   for ( let i = 0; i < dict.words.length; ++i ) {
-    // 8000回ループの間、時々 event loopに制御を渡す
-    if ( i % step == 0 ) { await sleep( CHUNK_YIELD_MS ); }
+    // 8000回ループの間、時々 event loopに制御を渡し、
+    // 入力が変わっていたら（結果が使われないので）中断する
+    if ( i % GREP_CHECK_STEP == 0 ) {
+      await yieldIfNeeded();
+      if ( input_pending )  return false;
+    }
 
     let wd = dict.hira[i];
 
@@ -300,7 +310,7 @@ async function grep( pattern, blow_chars, ng_chars ) {
         // どの NG 文字にも一致しない
       ( ng_chars.length == 0 || wd.search( ng_re ) == -1 ) &&
         // 検索パターンに一致
-      ( wd.search( match_re ) >= 0 ) ) {
+      match_re.test( wd ) ) {
 
       // 候補単語に追加
       candidate_words.push( dict.words[i] );
@@ -329,14 +339,14 @@ async function grep( pattern, blow_chars, ng_chars ) {
 
   update_doc( 'grep_condition',  html );
 
-  // 候補単語に色を付ける処理が重たいので
-  // 分割処理して、時々 event loop に制御を渡す
-  let sub_len = Math.max( CANDIDATE_CHUNK_MIN, Math.floor( lines.length / CANDIDATE_CHUNK_DIV ) );
-  await renderChunked( 'candidate_words', lines, sub_len, chunk =>
-    chunk.join( "<br>" ).replace( searchState.mustRE, '<span class="B">$&</span>' )
+  // 候補単語に色を付ける（スクロールで追加される分も、この時点の mustRE を使う）
+  const mustRE = searchState.mustRE;
+  renderLazy( 'candidate_words', lines,
+    chunk => chunk.join( "<br>" ).replace( mustRE, '<span class="B">$&</span>' )
   );
 
   log( "< grep()" );
+  return true;
 }
 
 //
@@ -373,32 +383,45 @@ async function show_used_chars() {
 async function refine() {
   log( "> refine()" );
 
-  log( "> dict.words.forEach" );
+  log( "> score" );
   // dict.words[] の単語に rate で重みを付ける
-  let score = {}
-
-  let hira_db = ( shrinked )? dict.charsShrunk : dict.chars;
-  for ( let i = 0; i < dict.words.length; i++ ) {
-    let s   = 0;
-    hira_db[i].forEach( ( c ) => {
-      s += ( searchState.mustKanaDic[ c ] == 0 )? ( searchState.candidateChars[c] || 0 ) : 0;
-    });
-    if ( s > 0 ) score[ dict.words[i] ] = s;
+  // （同じ表記の単語は最初の 1 つだけ。重みゼロは対象外）
+  const n  = dict.words.length;
+  const cc = searchState.candidateChars;
+  const mk = searchState.mustKanaDic;
+  let score = new Int32Array( n );
+  let max   = 0;
+  for ( let i = 0; i < n; i++ ) {
+    if ( !dict.first[i] )  continue;
+    let s  = 0;
+    const cs = dict.chars[i];
+    for ( let j = 0; j < cs.length; j++ ) {
+      const c = cs[j];
+      if ( mk[ c ] == 0 )  s += cc[c] || 0;   // 必ず含まれる文字ではないものだけ数える
+    }
+    score[i] = s;
+    if ( s > max )  max = s;
   }
-
-  log( "< dict.words.forEach" );
   // => { けものみち:9, わさびもち:10, ちょっけつ: 8,,, }
 
-  // 重みでソート、重みゼロをフィルタリング
+  // 重みの大きい順に並べる（同じ重みなら辞書の順）: 計数ソート
+  let start_of = new Int32Array( max + 2 );
+  for ( let i = 0; i < n; i++ )  if ( score[i] > 0 )  start_of[ max - score[i] + 1 ]++;
+  for ( let k = 1; k < start_of.length; k++ )  start_of[k] += start_of[k - 1];
+  const total  = start_of[ start_of.length - 1 ];
+  let   sorted = new Int32Array( total );   // 重みの大きい順の dict の添字
+  for ( let i = 0; i < n; i++ )  if ( score[i] > 0 )  sorted[ start_of[ max - score[i] ]++ ] = i;
+  log( "<" );
+
   // 行単位でスライス
-  let score_hist = dic_sort( score );
   let lines = [];
   log( "> make lines" );
-  for ( let i = 0; i < score_hist.length; i += REFINE_WORDS_COLUMNS ) {
-    lines.push( score_hist.slice( i, i + REFINE_WORDS_COLUMNS ).
-                map( sc => ('    ' + sc.value ).slice( -5 ) + ':' + escapeHTML( sc.key ) ).
-                join( '　' )
-              );
+  let line = '';
+  for ( let k = 0; k < total; k++ ) {
+    const i = sorted[k];
+    const e = ( '    ' + score[i] ).slice( -5 ) + ':' + dict.html[i];
+    line = ( k % REFINE_WORDS_COLUMNS == 0 )? e : line + '　' + e;
+    if ( k % REFINE_WORDS_COLUMNS == REFINE_WORDS_COLUMNS - 1 || k == total - 1 )  lines.push( line );
   }
   log( "<" );
   // => " 10:わさびもち　9:おともだち　9: けものみち"
@@ -413,60 +436,77 @@ async function refine() {
     '' );
   let unused_re = new RegExp( '[' + unused_chars + hiraToKata(unused_chars) + ']+', 'g' );
 
-  // 候補単語に色を付ける処理が重たいので、分割処理して時々 event loop に制御を渡す
-  let sub_len = Math.max( 1, Math.floor( dict.words.length / REFINE_CHUNK_DIV ) );
-  await renderChunked( 'refine_words', lines, sub_len, chunk =>
-    chunk.join( "<br>" ).
-      replace( searchState.mustRE, '<span class="R">$&</span>' ).
-      replace( unused_re,          '<span class="O">$&</span>' )
+  // 候補単語に色を付ける（スクロールで追加される分も、この時点の mustRE を使う）
+  const mustRE = searchState.mustRE;
+  renderLazy( 'refine_words', lines,
+    chunk => chunk.join( "<br>" ).
+      replace( mustRE,   '<span class="R">$&</span>' ).
+      replace( unused_re, '<span class="O">$&</span>' )
   );
-  update_doc( 'refine_num', '' + score_hist.length );
+  update_doc( 'refine_num', '' + total );
   log( "< refine()" );
 }
 
 //
 // キー入力で呼ばれる
-// <input>の内容を取り出して grep(), show_used_chars() を呼ぶ
+// <input>の内容を取り出して grep(), show_used_chars(), refine() を呼ぶ
 //
 async function analyze() {
-  log( "> analyze()" );
-  const h = (i) => cur_chars[ "hit_"  + i ];  // 当たりの文字
-  const b = (i) => cur_chars[ "blow_" + i ];  // おしい文字
+  in_analyze    = true;
+  last_yield_t  = performance.now();
+  let aborted   = false;  // 入力が変わったので途中で打ち切ったか
+  try {
+    log( "> analyze()" );
+    const h = (i) => cur_chars[ "hit_"  + i ];  // 当たりの文字
+    const b = (i) => cur_chars[ "blow_" + i ];  // おしい文字
 
-  let hit_c  =  [1,2,3,4,5].map( i => h(i) ).join('');
-  let blow_c =  [1,2,3,4,5].map( i => b(i) ).join('');
-  let pattern = [1,2,3,4,5].map( i =>
-    ( h(i).length > 0 )? ( '['  + h(i) + ']' ) : //そこに含まれる
-    ( b(i).length > 0 )? ( '[^' + b(i) + ']' ) : // そこには含まれない
-    '.'                                          // なんでもOK
-  ).join('');
-  let ng_chars = cur_chars[ "none" ];
+    let hit_c  =  [1,2,3,4,5].map( i => h(i) ).join('');
+    let blow_c =  [1,2,3,4,5].map( i => b(i) ).join('');
+    let pattern = [1,2,3,4,5].map( i =>
+      ( h(i).length > 0 )? ( '['  + h(i) + ']' ) : //そこに含まれる
+      ( b(i).length > 0 )? ( '[^' + b(i) + ']' ) : // そこには含まれない
+      '.'                                          // なんでもOK
+    ).join('');
+    let ng_chars = cur_chars[ "none" ];
 
-  // 必ず含まれる文字の RegEx
-  let must_chars = uniqSorted( ( hit_c + blow_c ).split('') ).join('');
-  KANA_LIST.forEach( c => {
-    searchState.mustKanaDic[ c ]  = must_chars.indexOf( c ) >= 0 ? 1: 0;
-  });
-  searchState.mustRE = new RegExp( '[' + must_chars + hiraToKata(must_chars) + ']', 'g' );
+    // 必ず含まれる文字の RegEx
+    let must_chars = uniqSorted( ( hit_c + blow_c ).split('') ).join('');
+    KANA_LIST.forEach( c => {
+      searchState.mustKanaDic[ c ]  = must_chars.indexOf( c ) >= 0 ? 1: 0;
+    });
+    searchState.mustRE = new RegExp( '[' + must_chars + hiraToKata(must_chars) + ']', 'g' );
 
-  // blow_chars を含み、cur_chars[ "none" ]を含まず
-  // pattern にマッチする 単語 を調べる
-  // その単語に含まれる文字 => searchState.candidateChars
-  await grep( pattern, blow_c, ng_chars );
+    // blow_chars を含み、cur_chars[ "none" ]を含まず
+    // pattern にマッチする 単語 を調べる
+    // その単語に含まれる文字 => searchState.candidateChars
+    if ( !await grep( pattern, blow_c, ng_chars ) ) {
+      aborted = true;
+      return;
+    }
 
-  // 検索結果の単語に含まれる文字(searchState.candidateChars)を頻度順に表示
-  await show_used_chars();
+    // 検索結果の単語に含まれる文字(searchState.candidateChars)を頻度順に表示
+    await show_used_chars();
 
-  // 絞り込みのための候補単語を表示
-  await refine();
+    // 絞り込みのための候補単語を表示
+    // （grep() の最後の yield の後は処理が途切れないので、ここで入力が変わることはない）
+    await refine();
 
-  log( "< analyze()" );
-  in_analyze = false;
+    log( "< analyze()" );
+  }
+  catch ( e ) {
+    console.error( "analyze() failed: ", e );
+  }
+  finally {
+    // 例外が起きても in_analyze を戻す（戻さないと以後の入力が全て無視される）
+    in_analyze = false;
 
-  // analyze() 実行中に入力が変化していたら、続けてチェックする
-  if ( input_pending ) {
-    input_pending = false;
-    check_input();
+    // analyze() 実行中に入力が変化していたら、続けてチェックする
+    if ( input_pending ) {
+      input_pending = false;
+      check_input();
+      // 入力が実質変わっていなくても、中断した分の表示は更新しておく
+      if ( aborted && !in_analyze )  analyze();
+    }
   }
 }
 
